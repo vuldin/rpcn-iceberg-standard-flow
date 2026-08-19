@@ -1,0 +1,173 @@
+# Iceberg sink: SINGLE FILE, for the Redpanda Cloud managed pipeline editor.
+#
+# Use this one when the pipeline is created in Redpanda Cloud (Connect >
+# Pipelines, the YAML/Visual editor). The Cloud editor takes ONE config and has
+# no CLI, so `-r` (resources), `-e` (env-file) and `-t` (templates) are not
+# available there. The shared envelope is therefore inlined below.
+#
+# Everything between the BEGIN and END markers is identical in every topic's
+# pipeline. Copy it verbatim; only the input topic, the consumer group, and
+# `namespace` / `table` in the output change per topic. If you would rather not
+# copy it by hand, have CI splice `shared/envelope.yaml` into this file and
+# deploy the rendered result through the Cloud API or the Terraform provider.
+#
+# Secrets come from the Cloud Secrets Store, referenced with the
+# dollar-brace secrets.NAME form used throughout the config below. Create them
+# under Secrets Store with the Redpanda Connect scope; IDs must match
+# ^[A-Z][A-Z0-9_]*$.
+#
+# Note: do not write that interpolation form inside a YAML comment. The linter
+# scans raw file text for it and reports the placeholder as an unset variable.
+
+input:
+  redpanda:
+    seed_brokers: [ "${secrets.RP_SEED_BROKERS}" ]
+
+    # ---- per topic ----
+    topics: [ "items-cdc-v1" ]
+    consumer_group: "iceberg-sink-items-v1"
+    # -------------------
+
+    start_offset: earliest
+    tls:
+      enabled: true
+    sasl:
+      - mechanism: SCRAM-SHA-512
+        username: "${secrets.RP_SASL_USER}"
+        password: "${secrets.RP_SASL_PASS}"
+
+pipeline:
+  processors:
+    - schema_registry_decode:
+        url: "${secrets.RP_SCHEMA_REGISTRY_URL}"
+        basic_auth:
+          enabled: true
+          username: "${secrets.RP_SCHEMA_REGISTRY_USER}"
+          password: "${secrets.RP_SCHEMA_REGISTRY_PASS}"
+
+    # A decode failure is a real event, not something to swallow.
+    - catch:
+        - mapping: |
+            meta dlq_reason = "schema_registry_decode: " + error()
+
+    # ===================== BEGIN shared envelope =====================
+    # Identical for every topic. Source of truth: shared/envelope.yaml.
+    - switch:
+        # ---- Known event types: map to a flat Iceberg row. -------------------
+        - check: '[ "CREATE", "UPDATE", "DELETE" ].contains(this.header.operation.event | "")'
+          processors:
+            - mapping: |
+                let event = this.header.operation.event
+
+                # Top-level identity + partition columns.
+                #
+                # ts_parse produces a real timestamp value. Iceberg rejects a bare
+                # epoch number or a string in a temporal identifier column, so
+                # this parse is required, not cosmetic.
+                root.publishedwhen = this.header.publishedWhen.ts_parse("2006-01-02T15:04:05.999999999Z07:00")
+                root.entityid      = this.header.entityId
+
+                # The envelope carries through with the nested timestamp typed to
+                # match the table's `timestamp` column. `$schema` and `$id` are
+                # dropped: they are envelope routing metadata, they are not in the
+                # target DDL, and leaving them in creates two junk columns named
+                # `$schema` / `$id` via schema evolution.
+                root.header = this.header.without("$schema", "$id")
+                root.header.publishedWhen = root.publishedwhen
+
+                # Flatten data.attributes up into data, keeping data.id.
+                #
+                # This is the line that removes the per-topic work: there is no
+                # field list to maintain. A producer adding an attribute yields a
+                # new column automatically (with schema_evolution.enabled: true).
+                # Fields with no home in the target table are dropped here.
+                #
+                # `.or({})` is load-bearing, not defensive noise. In the envelope schema a
+                # DeleteMessage has `additionalProperties: false` and `header` as
+                # its ONLY property, so a legal DELETE carries no `data` at all.
+                # `let` bindings evaluate eagerly, before the DELETE branch below,
+                # so reading `this.data` directly fails with "expected object
+                # value, got null" and sends every DELETE to the DLQ.
+                let src   = this.data.or({})
+                let base  = $src.without("attributes", "description", "owner")
+                let attrs = $src.attributes.or({})
+                root.data = if $event == "DELETE" { null } else { $attrs.merge($base) }
+
+                # The output section turns this into a row_operation, or ignores
+                # it in append mode where DELETEs are kept as tombstone rows.
+                meta cdc_event = $event
+
+        # ---- Anything else: flag for the DLQ. -------------------------------
+        #
+        # This branch is load-bearing. A `switch` with no matching case passes the
+        # message through COMPLETELY UNMAPPED, so without it a new event type (or
+        # a DOMAIN_EVENT) reaches the Iceberg output in raw wire shape: no
+        # publishedwhen/entityid columns, data still nested under attributes.
+        # Verified against Redpanda Connect 4.102.0.
+        - check: "true"
+          processors:
+            - mapping: |
+                meta dlq_reason = "unsupported_event:" + (this.header.operation.event | "missing").string()
+    # ====================== END shared envelope ======================
+
+output:
+  switch:
+    cases:
+      # ---- DLQ: unmapped or undecodable records, with the reason attached. ---
+      - check: 'errored() || @dlq_reason != null'
+        output:
+          redpanda:
+            seed_brokers: [ "${secrets.RP_SEED_BROKERS}" ]
+            topic: "dlq.iceberg-sink"
+            key: '${! @dlq_reason }'
+            tls:
+              enabled: true
+            sasl:
+              - mechanism: SCRAM-SHA-512
+                username: "${secrets.RP_SASL_USER}"
+                password: "${secrets.RP_SASL_PASS}"
+
+      # ---- Iceberg table. ---------------------------------------------------
+      - check: "true"
+        output:
+          iceberg:
+            catalog:
+              url: "${secrets.GLUE_CATALOG_URL}"
+              warehouse: "${secrets.GLUE_WAREHOUSE}"
+              auth:
+                aws_sigv4:
+                  service: glue
+                  region: us-east-2
+                  credentials:
+                    # Managed Cloud pipelines cannot use IRSA and cannot assume a
+                    # role through the default credential chain, so these must be
+                    # static keys for an IAM identity you own. See the
+                    # cross-account section of ../README.md before filling these.
+                    id: "${secrets.DATALAKE_AWS_KEY_ID}"
+                    secret: "${secrets.DATALAKE_AWS_SECRET}"
+                    role: "${secrets.DATALAKE_ROLE_ARN}"
+
+            # ---- per topic ----
+            namespace: inventory
+            table: item_price_events_v1
+            # -------------------
+
+            case_sensitive_columns: false
+
+            storage:
+              aws_s3:
+                bucket: "${secrets.DATALAKE_BUCKET}"
+                region: us-east-2
+                credentials:
+                  # The S3 leg does NOT accept a role ARN, only static keys.
+                  id: "${secrets.DATALAKE_AWS_KEY_ID}"
+                  secret: "${secrets.DATALAKE_AWS_SECRET}"
+
+            schema_evolution:
+              enabled: true
+              partition_spec: "(day(publishedwhen), bucket(25, entityid))"
+
+            batching:
+              count: 10000
+              period: 10s
+            max_in_flight: 16

@@ -1,0 +1,46 @@
+# Reproduction of the identifier_fields problem in naive keyed config.
+#
+# These are the naive config's actual settings: identifier_fields includes the publish
+# timestamp, and the table is partitioned by day(publishedwhen). Iceberg accepts
+# this without complaint because the partition rule is satisfied (every partition
+# source column IS an identifier field).
+#
+# Run it against the same 7-event seed as the other modes and compare:
+#
+#   correct upsert (ident=[entityid]):            total-records 2
+#   this config    (ident=[entityid,publishedwhen]): total-records 5
+#
+# The UPDATEs append instead of replacing, because the delete key (entity, newTs)
+# matches no existing row. The DELETE fails the same way: E3 was created at one
+# timestamp and deleted at another, so its equality delete matches nothing and
+# the row survives.
+
+output_resources:
+  - label: iceberg_sink
+    iceberg:
+      catalog:
+        url: "${ICEBERG_CATALOG_URL:http://127.0.0.1:8181}"
+        warehouse: "${ICEBERG_WAREHOUSE:s3://warehouse/}"
+      namespace: "${ICEBERG_NAMESPACE:inventory}"
+      table: "${ICEBERG_TABLE_BADKEY:item_price_badkey}"
+      case_sensitive_columns: false
+
+      row_operation: '${! match @cdc_event { "DELETE" => "delete", _ => "upsert" } }'
+      identifier_fields: [ entityid, publishedwhen ]
+
+      storage:
+        aws_s3:
+          bucket: "${S3_BUCKET:warehouse}"
+          region: "${AWS_REGION:us-east-1}"
+          endpoint: "${S3_ENDPOINT:http://127.0.0.1:9000}"
+          force_path_style_urls: true
+          credentials:
+            id: "${S3_KEY_ID:minioadmin}"
+            secret: "${S3_SECRET:minioadmin}"
+      schema_evolution:
+        enabled: true
+        partition_spec: "(day(publishedwhen), bucket(25, entityid))"
+      batching:
+        count: 100
+        period: 2s
+      max_in_flight: 1

@@ -1,0 +1,40 @@
+# The sink under test. Structurally identical to pipelines/items.yaml, with
+# local endpoints and no TLS/SASL (the harness runs Redpanda in plaintext).
+#
+# The output resource `iceberg_sink` is supplied by -r, so the same config runs
+# against a real Iceberg table or against a capture file:
+#
+#   -r output-iceberg.yaml   real writes to the local REST catalog + MinIO
+#   -r output-capture.yaml   no license needed, rows land in captured-rows.jsonl
+
+input:
+  redpanda:
+    seed_brokers: [ "${RP_BROKERS:127.0.0.1:9092}" ]
+    topics: [ "${SRC_TOPIC:acme.items.v1}" ]
+    consumer_group: "${CONSUMER_GROUP:iceberg-sink-e2e}"
+    start_offset: earliest
+
+pipeline:
+  processors:
+    - schema_registry_decode:
+        url: "${SR_URL:http://127.0.0.1:8081}"
+
+    - catch:
+        - mapping: |
+            meta dlq_reason = "schema_registry_decode: " + error()
+
+    - resource: cdc_envelope
+
+output:
+  switch:
+    cases:
+      - check: 'errored() || @dlq_reason != null'
+        output:
+          redpanda:
+            seed_brokers: [ "${RP_BROKERS:127.0.0.1:9092}" ]
+            topic: "${DLQ_TOPIC:acme.items.v1.dlq}"
+            key: '${! @dlq_reason }'
+
+      - check: "true"
+        output:
+          resource: iceberg_sink

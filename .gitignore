@@ -1,0 +1,16 @@
+# Enterprise license: never commit.
+redpanda.license
+*.license
+
+# Harness output / generated artifacts.
+local/e2e/captured-rows.jsonl
+local/e2e/schema/cdc-envelope-registrable.json
+
+# Local environment files (only the .example is tracked).
+env/*.env
+!env/*.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/

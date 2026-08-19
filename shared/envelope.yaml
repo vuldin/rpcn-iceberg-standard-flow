@@ -1,0 +1,77 @@
+# shared envelope logic.
+#
+# Every topic shares the same envelope (header + polymorphic data keyed on
+# operation.event), so this mapping is written once here and referenced by every
+# per-topic pipeline with a single line:
+#
+#   pipeline:
+#     processors:
+#       - resource: cdc_envelope
+#
+# Pull it in at run time with -r:
+#
+#   rpk connect run -r ./shared/envelope.yaml ./pipelines/items.yaml
+#
+# This resource is deliberately mode-agnostic. It exposes the event type as
+# `@cdc_event` metadata and leaves the append-vs-upsert decision to the output
+# section of each pipeline, which is where the rest of that decision lives
+# (row_operation, identifier_fields, partition_spec, max_in_flight).
+
+processor_resources:
+  - label: cdc_envelope
+    switch:
+      # ---- Known event types: map to a flat Iceberg row. -------------------
+      - check: '[ "CREATE", "UPDATE", "DELETE" ].contains(this.header.operation.event | "")'
+        processors:
+          - mapping: |
+              let event = this.header.operation.event
+
+              # Top-level identity + partition columns.
+              #
+              # ts_parse produces a real timestamp value. Iceberg rejects a bare
+              # epoch number or a string in a temporal identifier column, so
+              # this parse is required, not cosmetic.
+              root.publishedwhen = this.header.publishedWhen.ts_parse("2006-01-02T15:04:05.999999999Z07:00")
+              root.entityid      = this.header.entityId
+
+              # The envelope carries through with the nested timestamp typed to
+              # match the table's `timestamp` column. `$schema` and `$id` are
+              # dropped: they are envelope routing metadata, they are not in the
+              # target DDL, and leaving them in creates two junk columns named
+              # `$schema` / `$id` via schema evolution.
+              root.header = this.header.without("$schema", "$id")
+              root.header.publishedWhen = root.publishedwhen
+
+              # Flatten data.attributes up into data, keeping data.id.
+              #
+              # This is the line that removes the per-topic work: there is no
+              # field list to maintain. A producer adding an attribute yields a
+              # new column automatically (with schema_evolution.enabled: true).
+              # Fields with no home in the target table are dropped here.
+              #
+              # `.or({})` is load-bearing, not defensive noise. In the envelope schema a
+              # DeleteMessage has `additionalProperties: false` and `header` as
+              # its ONLY property, so a legal DELETE carries no `data` at all.
+              # `let` bindings evaluate eagerly, before the DELETE branch below,
+              # so reading `this.data` directly fails with "expected object
+              # value, got null" and sends every DELETE to the DLQ.
+              let src   = this.data.or({})
+              let base  = $src.without("attributes", "description", "owner")
+              let attrs = $src.attributes.or({})
+              root.data = if $event == "DELETE" { null } else { $attrs.merge($base) }
+
+              # The output section turns this into a row_operation, or ignores
+              # it in append mode where DELETEs are kept as tombstone rows.
+              meta cdc_event = $event
+
+      # ---- Anything else: flag for the DLQ. -------------------------------
+      #
+      # This branch is load-bearing. A `switch` with no matching case passes the
+      # message through COMPLETELY UNMAPPED, so without it a new event type (or
+      # a DOMAIN_EVENT) reaches the Iceberg output in raw wire shape: no
+      # publishedwhen/entityid columns, data still nested under attributes.
+      # Verified against Redpanda Connect 4.102.0.
+      - check: "true"
+        processors:
+          - mapping: |
+              meta dlq_reason = "unsupported_event:" + (this.header.operation.event | "missing").string()

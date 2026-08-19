@@ -1,0 +1,36 @@
+# Real Iceberg writes against the local REST catalog + MinIO.
+# Requires an enterprise license that includes the Connect product.
+#
+# APPEND mode, mirroring the recommendation in the top-level README: every event
+# becomes a row, commits coalesce, and current state comes from a view.
+#
+# Set ICEBERG_MODE=upsert to swap in the keyed variant instead (see
+# output-iceberg-upsert.yaml).
+
+output_resources:
+  - label: iceberg_sink
+    iceberg:
+      catalog:
+        url: "${ICEBERG_CATALOG_URL:http://127.0.0.1:8181}"
+        warehouse: "${ICEBERG_WAREHOUSE:s3://warehouse/}"
+      namespace: "${ICEBERG_NAMESPACE:inventory}"
+      table: "${ICEBERG_TABLE:item_price_events_v1}"
+      case_sensitive_columns: false
+      storage:
+        aws_s3:
+          bucket: "${S3_BUCKET:warehouse}"
+          region: "${AWS_REGION:us-east-1}"
+          endpoint: "${S3_ENDPOINT:http://127.0.0.1:9000}"
+          force_path_style_urls: true
+          credentials:
+            id: "${S3_KEY_ID:minioadmin}"
+            secret: "${S3_SECRET:minioadmin}"
+      schema_evolution:
+        enabled: true
+        partition_spec: "(day(publishedwhen), bucket(25, entityid))"
+      # Small batch so the harness commits promptly. Production values are
+      # count 10000 / period 10s per the tuning guide.
+      batching:
+        count: 100
+        period: 2s
+      max_in_flight: 16

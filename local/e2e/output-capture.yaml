@@ -1,0 +1,24 @@
+# License-free stand-in for the Iceberg output.
+#
+# Writes the exact rows that would have gone to Iceberg, plus the derived
+# row_operation metadata, to captured-rows.jsonl. Use this to validate the
+# mapping and the output-switch routing when no enterprise license is available.
+
+output_resources:
+  - label: iceberg_sink
+    file:
+      path: "${CAPTURE_PATH:./captured-rows.jsonl}"
+      codec: lines
+    # Output-level processors are a sibling of the component, not a field of it.
+    processors:
+      - mapping: |
+          root = {
+            "row": this,
+            "derived": {
+              "cdc_event":     @cdc_event,
+              "row_operation": match @cdc_event {
+                "DELETE" => "delete",
+                _        => "upsert",
+              },
+            },
+          }

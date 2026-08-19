@@ -1,0 +1,107 @@
+# Per-topic pipeline: items.
+#
+# This is the whole thing a developer writes to stand up a new Iceberg table.
+# Copy this file, change the input topic, the consumer group, and the namespace
+# and table in the output. Everything else is shared or comes from the
+# environment.
+#
+# Run:
+#   rpk connect run -r ./shared/envelope.yaml -e ./env/dev.env ./pipelines/items.yaml
+
+input:
+  redpanda:
+    seed_brokers: [ "${RP_SEED_BROKERS}" ]
+    topics: [ "items-cdc-v1" ]
+    consumer_group: "iceberg-sink-items-v1"
+    start_offset: earliest
+    tls:
+      enabled: true
+    sasl:
+      - mechanism: SCRAM-SHA-512
+        username: "${RP_SASL_USER}"
+        password: "${RP_SASL_PASS}"
+
+pipeline:
+  processors:
+    - schema_registry_decode:
+        url: "${RP_SCHEMA_REGISTRY_URL}"
+        basic_auth:
+          enabled: true
+          username: "${RP_SCHEMA_REGISTRY_USER}"
+          password: "${RP_SCHEMA_REGISTRY_PASS}"
+
+    # A decode failure is a real event, not something to swallow. Flag it and
+    # let the output route it to the DLQ topic with its error text.
+    - catch:
+        - mapping: |
+            meta dlq_reason = "schema_registry_decode: " + error()
+
+    - resource: cdc_envelope
+
+output:
+  switch:
+    cases:
+      # ---- DLQ: unmapped or undecodable records, with the reason attached. ---
+      - check: 'errored() || @dlq_reason != null'
+        output:
+          redpanda:
+            seed_brokers: [ "${RP_SEED_BROKERS}" ]
+            topic: "${DLQ_TOPIC:dlq.iceberg-sink}"
+            key: '${! @dlq_reason }'
+            tls:
+              enabled: true
+            sasl:
+              - mechanism: SCRAM-SHA-512
+                username: "${RP_SASL_USER}"
+                password: "${RP_SASL_PASS}"
+
+      # ---- Iceberg table. ---------------------------------------------------
+      - check: "true"
+        output:
+          iceberg:
+            catalog:
+              url: "${GLUE_CATALOG_URL}"
+              warehouse: "${GLUE_WAREHOUSE}"
+              auth:
+                aws_sigv4:
+                  service: glue
+                  region: "${AWS_REGION}"
+                  credentials:
+                    # Cross-account: the Glue leg CAN assume a role in the 
+                    # data-lake account. See README for the S3 leg, which
+                    # cannot, and what that means for the deployment target.
+                    id: "${DATALAKE_AWS_KEY_ID}"
+                    secret: "${DATALAKE_AWS_SECRET}"
+                    role: "${DATALAKE_ROLE_ARN}"
+
+            # ---- The only per-topic lines in the output. ------------------
+            namespace: inventory
+            table: item_price_events_v1
+
+            # Glue/Athena treat column names as case-insensitive, and the
+            # envelope carries camelCase fields (sourceApplication,
+            # insertDateTimeUTC). Without this they would trigger schema
+            # evolution instead of landing in the existing lowercase columns.
+            case_sensitive_columns: false
+
+            storage:
+              aws_s3:
+                bucket: "${DATALAKE_BUCKET}"
+                region: "${AWS_REGION}"
+                credentials:
+                  id: "${DATALAKE_AWS_KEY_ID}"
+                  secret: "${DATALAKE_AWS_SECRET}"
+
+            # Let Connect create the table on first write, so a new topic needs
+            # no hand-written Athena DDL. Partition spec is applied at creation
+            # only; it is ignored if the table already exists.
+            schema_evolution:
+              enabled: true
+              partition_spec: "(day(publishedwhen), bucket(25, entityid))"
+
+            # Append mode: commits coalesce, so batch for throughput.
+            # Roughly 10k rows or 10s per commit, whichever comes first.
+            batching:
+              count: 10000
+              period: 10s
+            max_in_flight: 16

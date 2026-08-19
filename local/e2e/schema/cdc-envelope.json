@@ -1,0 +1,227 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://schemas.example.com/change-event-message/v1/item-with-attributes",
+  "title": "ChangeEventMessage",
+  "description": "A representative change-event envelope: a typed header plus a polymorphic payload, with the message type selected by a top-level oneOf and discriminated by header.operation.event. This is the shape most organizations converge on for an org-wide CDC standard, and it exercises the properties that matter for an Iceberg sink: a header-only DELETE arm, keyword-named header fields, and a deeply nested attributes payload.",
+
+  "oneOf": [
+    { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/CreateMessage" },
+    { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/UpdateMessage" },
+    { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/DeleteMessage" },
+    { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/DomainMessage" }
+  ],
+
+  "definitions": {
+    "CreateMessage": {
+      "type": "object",
+      "required": ["header", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "allOf": [
+            { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ChangeEventMessageHeader" },
+            { "properties": { "operation": { "properties": { "event": { "const": "CREATE" } } } } }
+          ]
+        },
+        "data": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ItemPricePayload" }
+      }
+    },
+
+    "UpdateMessage": {
+      "type": "object",
+      "required": ["header", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "allOf": [
+            { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ChangeEventMessageHeader" },
+            { "properties": { "operation": { "properties": { "event": { "const": "UPDATE" } } } } }
+          ]
+        },
+        "data": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ItemPricePayload" }
+      }
+    },
+
+    "DeleteMessage": {
+      "description": "A DELETE carries no data at all. This is deliberate and load-bearing for the sink: a mapping that reads `this.data` unconditionally fails on these messages.",
+      "type": "object",
+      "required": ["header"],
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "allOf": [
+            { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ChangeEventMessageHeader" },
+            { "properties": { "operation": { "properties": { "event": { "const": "DELETE" } } } } }
+          ]
+        }
+      }
+    },
+
+    "DomainMessage": {
+      "description": "A domain event. Uses a header variant whose operation requires subEvent.",
+      "type": "object",
+      "required": ["header"],
+      "additionalProperties": false,
+      "properties": {
+        "header": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ChangeEventMessageHeaderDomain" },
+        "data": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/ItemPricePayload" }
+      }
+    },
+
+    "ChangeEventMessageHeader": {
+      "type": "object",
+      "required": ["$schema", "operation", "entityId", "messageId", "publishedWhen", "environment"],
+      "properties": {
+        "$schema": {
+          "description": "Declares which envelope contract this message follows. Note that this is a PROPERTY named $schema, not the JSON Schema keyword. Older Redpanda Schema Registry builds mis-scoped this; see the README.",
+          "type": "string"
+        },
+        "$id": {
+          "description": "Identifies the concrete message variant. Also a property name, not the keyword.",
+          "type": "string"
+        },
+        "operation": {
+          "type": "object",
+          "required": ["event"],
+          "properties": {
+            "event": {
+              "type": "string",
+              "enum": ["CREATE", "UPDATE", "DELETE"],
+              "description": "The type of change operation"
+            },
+            "subEvent": {
+              "type": "string",
+              "description": "Optional sub-event classifier. Typed string and NOT nullable, so it must be absent rather than null when unused."
+            }
+          }
+        },
+        "entityId": { "type": "string", "description": "Stable identity of the entity across its lifetime" },
+        "messageId": { "type": "string", "description": "Unique per message" },
+        "publishedWhen": { "type": "string", "description": "ISO 8601 timestamp when the message was published" },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string" },
+            "who": { "type": "string" }
+          }
+        },
+        "environment": {
+          "type": "object",
+          "required": ["sourceApplication", "deployment"],
+          "properties": {
+            "ip": { "type": "string" },
+            "sourceApplication": { "type": "string" },
+            "deployment": { "type": "string" }
+          }
+        }
+      }
+    },
+
+    "ChangeEventMessageHeaderDomain": {
+      "type": "object",
+      "required": ["$schema", "operation", "entityId", "messageId", "publishedWhen", "environment"],
+      "properties": {
+        "$schema": { "type": "string" },
+        "$id": { "type": "string" },
+        "operation": {
+          "type": "object",
+          "required": ["event", "subEvent"],
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "DOMAIN_EVENT",
+              "description": "The event type for domain events"
+            },
+            "subEvent": {
+              "type": "string",
+              "description": "Required sub-event classifier for domain events"
+            }
+          }
+        },
+        "entityId": { "type": "string" },
+        "messageId": { "type": "string" },
+        "publishedWhen": { "type": "string" },
+        "actor": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string" },
+            "who": { "type": "string" }
+          }
+        },
+        "environment": {
+          "type": "object",
+          "required": ["sourceApplication", "deployment"],
+          "properties": {
+            "ip": { "type": "string" },
+            "sourceApplication": { "type": "string" },
+            "deployment": { "type": "string" }
+          }
+        }
+      }
+    },
+
+    "ItemPricePayload": {
+      "description": "Business payload. `id` sits alongside an `attributes` object, which is the pattern the sink flattens. description/owner have no home in the target table and are dropped by the mapping.",
+      "type": "object",
+      "required": ["id", "attributes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "description": { "type": "string" },
+        "owner": { "type": "string" },
+        "attributes": {
+          "type": "object",
+          "required": ["priceTier", "groupKey"],
+          "additionalProperties": false,
+          "properties": {
+            "priceTier": { "type": "string" },
+            "insertDateTimeUTC": { "type": "string" },
+            "groupKey": { "type": "string" },
+            "categoryCode": { "type": "string" },
+            "categoryType": { "type": "string" },
+            "channelCode": { "type": "string" },
+            "channelType": { "type": "string" },
+            "packagingType": { "type": "string" },
+            "prices": {
+              "description": "A map of named price bands. Exercises Iceberg map<string, array<struct>> handling.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/PriceBand" }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "PriceBand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "samples": { "type": "integer" },
+        "unitType": { "type": "string" },
+        "bestFitOrdinal": { "type": "integer" },
+        "contributors": { "type": "integer" },
+        "standardDeviation": { "type": "number" },
+        "escalation": { "type": "string" },
+        "quantity": { "type": "number" },
+        "surchargePerCase": { "type": "number" },
+        "thresholdFilter": { "type": "number" },
+        "standardDeviationPerUnit": { "type": "number" },
+        "perUnit": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/PriceFigures" },
+        "perCase": { "$ref": "https://schemas.example.com/change-event-message/v1/item-with-attributes#/definitions/PriceFigures" }
+      }
+    },
+
+    "PriceFigures": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "highUsd": { "type": "number" },
+        "priceUsd": { "type": "number" },
+        "lowUsd": { "type": "number" }
+      }
+    }
+  }
+}

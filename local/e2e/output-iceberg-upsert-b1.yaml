@@ -1,0 +1,45 @@
+# Keyed UPSERT with ONE RECORD PER BATCH, to isolate the same-commit delete edge.
+# rather than reasoning about it from the docs.
+#
+# Note what is deliberately different from the append variant:
+#   - identifier_fields is the ENTITY key only
+#   - partitioning is bucket(entityid) only, with NO day(publishedwhen), because
+#     every partition source column must also be an identifier field
+#   - max_in_flight is 1 (lint enforces this for keyed writes)
+#
+# To reproduce the bug in naive keyed config, set:
+#   ICEBERG_IDENT="entityid,publishedwhen"
+#   ICEBERG_PARTITION="(day(publishedwhen), bucket(25, entityid))"
+# and use a fresh table name. UPDATEs then append instead of replacing.
+
+output_resources:
+  - label: iceberg_sink
+    iceberg:
+      catalog:
+        url: "${ICEBERG_CATALOG_URL:http://127.0.0.1:8181}"
+        warehouse: "${ICEBERG_WAREHOUSE:s3://warehouse/}"
+      namespace: "${ICEBERG_NAMESPACE:inventory}"
+      table: "${ICEBERG_TABLE_SMALLBATCH:item_price_smallbatch}"
+      case_sensitive_columns: false
+
+      # CREATE and UPDATE both upsert. Mapping CREATE to insert here is the
+      # documented way to get duplicate rows.
+      row_operation: '${! match @cdc_event { "DELETE" => "delete", _ => "upsert" } }'
+      identifier_fields: [ "${ICEBERG_IDENT:entityid}" ]
+
+      storage:
+        aws_s3:
+          bucket: "${S3_BUCKET:warehouse}"
+          region: "${AWS_REGION:us-east-1}"
+          endpoint: "${S3_ENDPOINT:http://127.0.0.1:9000}"
+          force_path_style_urls: true
+          credentials:
+            id: "${S3_KEY_ID:minioadmin}"
+            secret: "${S3_SECRET:minioadmin}"
+      schema_evolution:
+        enabled: true
+        partition_spec: "${ICEBERG_PARTITION:(bucket(25, entityid))}"
+      batching:
+        count: 1
+        period: 200ms
+      max_in_flight: 1

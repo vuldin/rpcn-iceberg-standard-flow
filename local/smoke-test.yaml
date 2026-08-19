@@ -1,0 +1,70 @@
+# Validate the shared envelope mapping with no cluster, no AWS, and no
+# enterprise license. Only the `iceberg` output is license-gated, so the whole
+# mapping can be exercised today against stdout.
+#
+#   rpk connect run -r ../shared/envelope.yaml ./smoke-test.yaml
+#
+# Expected: three mapped rows (CREATE, UPDATE, DELETE) carrying top-level
+# publishedwhen/entityid and a flattened `data`, then one row tagged with
+# dlq_reason=unsupported_event:DOMAIN_EVENT.
+
+input:
+  generate:
+    count: 4
+    interval: ""
+    mapping: |
+      let events = [ "CREATE", "UPDATE", "DELETE", "DOMAIN_EVENT" ]
+      let i = count("smoke") - 1
+
+      root.header = {
+        "actor":       { "type": "SERVICE", "who": "price-calc" },
+        "environment": { "ip": "10.0.0.1", "sourceApplication": "price-calc", "deployment": "dev" },
+        "publishedWhen": "2026-08-18T14:03:11.123456789Z",
+        "messageId":     "msg-" + $i.string(),
+        "entityId":      "entity-" + $i.string(),
+        "operation":     { "subEvent": null, "event": $events.index($i) }
+      }
+      root.data = {
+        "id":          "item-" + $i.string(),
+        "description": "dropped by the envelope",
+        "owner":       "also dropped",
+        "attributes": {
+          "priceTier":            "STANDARD",
+          "insertDateTimeUTC":   "2026-08-18T14:03:11Z",
+          "categoryCode":      "C1",
+          "categoryType":      "REGION",
+          "channelCode": "CH1",
+          "channelType": "REGION",
+          "packagingType":       "BOX",
+          "groupKey":             "C1-CH1-BOX",
+          "prices": {
+            "current": [
+              {
+                "samples": 42, "unitType": "SINGLE", "bestFitOrdinal": 1,
+                "contributors": 7, "standardDeviation": 0.5,
+                "escalation": "NONE", "quantity": 731.2,
+                "surchargePerCase": 0.31, "thresholdFilter": 50.0,
+                "standardDeviationPerUnit": 12.5,
+                "perUnit": { "highUsd": 1900.0, "priceUsd": 1750.0, "lowUsd": 1600.0 },
+                "perCase": { "highUsd": 2.6,    "priceUsd": 2.39,   "lowUsd": 2.19 }
+              }
+            ]
+          }
+        }
+      }
+
+pipeline:
+  processors:
+    - resource: cdc_envelope
+
+    # Surface the derived metadata alongside the row so the mapping is easy to
+    # eyeball. Remove this in a real pipeline.
+    - mapping: |
+        root = this
+        root._meta = {
+          "cdc_event":  @cdc_event,
+          "dlq_reason": @dlq_reason,
+        }
+
+output:
+  stdout: {}

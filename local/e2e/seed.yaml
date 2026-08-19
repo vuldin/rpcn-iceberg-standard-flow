@@ -1,0 +1,116 @@
+# Seeds the source topic with Schema-Registry-encoded records.
+#
+# This matters: it produces records in the real SR wire format (magic byte +
+# schema ID), so the sink's schema_registry_decode is exercised the same way it
+# would be against the producers. Feeding plain JSON would skip that entirely.
+#
+# Emits a deliberate mix:
+#   3 CREATE, 2 UPDATE (one re-updating an existing entity), 1 DELETE,
+#   1 DOMAIN_EVENT (must land in the DLQ, not the table).
+#
+# The UPDATE of an existing entity is the case that distinguishes append from
+# upsert behavior, so the row counts at the end are meaningful.
+
+input:
+  generate:
+    count: 7
+    interval: ""
+    mapping: |
+      let i = count("seed") - 1
+
+      # entity, event, and whether the payload is a full rate result.
+      let plan = [
+        { "entity": "E1", "event": "CREATE",       "full": true  },
+        { "entity": "E2", "event": "CREATE",       "full": true  },
+        { "entity": "E3", "event": "CREATE",       "full": true  },
+        { "entity": "E1", "event": "UPDATE",       "full": true  },
+        { "entity": "E2", "event": "UPDATE",       "full": true  },
+        { "entity": "E3", "event": "DELETE",       "full": false },  # no data field
+        { "entity": "E4", "event": "DOMAIN_EVENT", "full": true  }
+      ].index($i)
+
+      # Distinct timestamps so ordering is unambiguous downstream.
+      let ts = "2026-08-18T1" + $i.string() + ":00:00.000000000Z"
+
+      # Matches the cdc-envelope.json: the header
+      # carries $schema and $id, which the envelope must strip so they do not
+      # become table columns.
+      root.header = {
+        "$schema":     "https://schemas.example.com/change-event-message/v1",
+        "$id":         "https://schemas.example.com/change-event-message/v1/item",
+        "actor":       { "type": "SERVICE", "who": "price-calc" },
+        "environment": { "ip": "10.0.0.1", "sourceApplication": "price-calc", "deployment": "e2e" },
+        "publishedWhen": $ts,
+        "messageId":     "msg-" + $i.string(),
+        "entityId":      $plan.entity,
+        # subEvent is typed `string` and NOT nullable in the envelope schema, so it
+        # must be ABSENT rather than null on CREATE/UPDATE/DELETE. It is
+        # REQUIRED on DOMAIN_EVENT, whose header uses the Domain arm.
+        "operation": if $plan.event == "DOMAIN_EVENT" {
+          { "event": $plan.event, "subEvent": "RATE_RECALCULATED" }
+        } else {
+          { "event": $plan.event }
+        }
+      }
+
+      # DELETE carries NO data field. the DeleteMessage sets
+      # additionalProperties: false with `header` as its only property, so this
+      # is the legal shape, and it is what broke an earlier version of the
+      # envelope: eager `let` bindings read this.data before the DELETE branch.
+      root.data = if $plan.event == "DELETE" {
+        deleted()
+      } else if $plan.full {
+        {
+          "id":          "item-" + $plan.entity,
+          "description": "dropped by the envelope",
+          "owner":       "also dropped",
+          "attributes": {
+            "priceTier":            "STANDARD",
+            "insertDateTimeUTC":   "2026-08-18T00:00:00Z",
+            "groupKey":             "C1-CH1-BOX",
+            "categoryCode":      "C1",
+            "categoryType":      "REGION",
+            "channelCode": "CH1",
+            "channelType": "REGION",
+            "packagingType":       "BOX",
+            "prices": {
+              "current": [
+                {
+                  "samples": 42, "unitType": "SINGLE", "bestFitOrdinal": 1,
+                  "contributors": 7, "standardDeviation": 0.5,
+                  "escalation": "NONE", "quantity": 731.2,
+                  "surchargePerCase": 0.31, "thresholdFilter": 50.0,
+                  "standardDeviationPerUnit": 12.5,
+                  "perUnit": { "highUsd": 1900.0, "priceUsd": 1750.0, "lowUsd": 1600.0 },
+                  "perCase": { "highUsd": 2.6,    "priceUsd": 2.39,   "lowUsd": 2.19 }
+                }
+              ]
+            }
+          }
+        }
+      } else {
+        { "id": "item-" + $plan.entity }
+      }
+
+      meta kafka_key = $plan.entity
+
+pipeline:
+  processors:
+    - schema_registry_encode:
+        url: "${SR_URL:http://127.0.0.1:8081}"
+        subject: "${SRC_TOPIC:acme.items.v1}-value"
+
+    # Without this, an encode failure still produces the record unencoded, and
+    # the only symptom is a "missing magic byte" decode error in the sink. Drop
+    # it loudly instead so a schema mismatch is obvious at the seed step.
+    - catch:
+        - log:
+            level: ERROR
+            message: 'SEED ENCODE FAILED (record NOT produced): ${! error() }'
+        - mapping: 'root = deleted()' 
+
+output:
+  redpanda:
+    seed_brokers: [ "${RP_BROKERS:127.0.0.1:9092}" ]
+    topic: "${SRC_TOPIC:acme.items.v1}"
+    key: '${! @kafka_key }'

@@ -1,0 +1,44 @@
+# Keyed upsert via merge_strategy: copy-on-write (Connect 4.105.0+).
+#
+# Two things to notice, both of which the merge-on-read path cannot do:
+#
+#   1. identifier_fields is the ENTITY key only, while the table is STILL
+#      partitioned by day(publishedwhen). copy-on-write carries no
+#      partition-column-in-identifier_fields restriction, because it rewrites
+#      whole files by filter and routes new rows by value.
+#   2. The table only ever contains plain data files, so every engine can read
+#      it, and the irreversible v1->v2 upgrade is never forced.
+#
+# Trade-off is heavy write amplification: each mutating batch rewrites every
+# data file containing a touched key. Batch mode, not high-throughput streaming.
+
+output_resources:
+  - label: iceberg_sink
+    iceberg:
+      catalog:
+        url: "${ICEBERG_CATALOG_URL:http://127.0.0.1:8181}"
+        warehouse: "${ICEBERG_WAREHOUSE:s3://warehouse/}"
+      namespace: "${ICEBERG_NAMESPACE:inventory}"
+      table: "${ICEBERG_TABLE_COW:item_price_cow}"
+      case_sensitive_columns: false
+
+      row_operation: '${! match @cdc_event { "DELETE" => "delete", _ => "upsert" } }'
+      identifier_fields: [ entityid ]
+      merge_strategy: copy-on-write
+
+      storage:
+        aws_s3:
+          bucket: "${S3_BUCKET:warehouse}"
+          region: "${AWS_REGION:us-east-1}"
+          endpoint: "${S3_ENDPOINT:http://127.0.0.1:9000}"
+          force_path_style_urls: true
+          credentials:
+            id: "${S3_KEY_ID:minioadmin}"
+            secret: "${S3_SECRET:minioadmin}"
+      schema_evolution:
+        enabled: true
+        partition_spec: "(day(publishedwhen), bucket(25, entityid))"
+      batching:
+        count: 100
+        period: 2s
+      max_in_flight: 1
